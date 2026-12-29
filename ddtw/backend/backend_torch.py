@@ -79,11 +79,20 @@ def _softmin(values, gamma):
     return value, grads
 
 
+def _finite_min(values):
+    """Minimum of values, or 0 if it is not finite."""
+    minimum = torch.min(values)
+    return minimum if torch.isfinite(minimum) else torch.zeros_like(minimum)
+
+
 def _smoothmin(values, gamma):
     values = torch.clamp(values, max=1e20)
     _, soft_grads = _softmin(values, gamma)
-    value = torch.sum(values * soft_grads)
-    grads = soft_grads * (1 - (values - value) / gamma)
+    # weighted mean relative to the minimum: values - value would cancel for large values in float32
+    minimum = _finite_min(values)
+    relative = torch.sum((values - minimum) * soft_grads)
+    value = minimum + relative
+    grads = soft_grads * (1 - ((values - minimum) - relative) / gamma)
     return value, grads
 
 
@@ -93,7 +102,10 @@ def _sparsemin(values, gamma):
         value = torch.inf
         grads = torch.ones_like(values) / size
     else:
-        projected_values = -torch.clamp(values, max=1e20) / gamma
+        # shift by the minimum: sparsemin(v) = min(v) + sparsemin(v - min(v)) with the same gradients; without
+        # it, -v / gamma is large while the projection threshold is of order 1 (float32 cancellation)
+        minimum = _finite_min(values)
+        projected_values = -(torch.clamp(values, max=1e20) - minimum) / gamma
         sorted_values = projected_values.clone()
 
         # The candidate vector is small, so insertion sort keeps the reference
@@ -120,7 +132,7 @@ def _sparsemin(values, gamma):
         theta = cmax / rho
         grads = torch.clamp(projected_values - theta, min=0)
         value = -torch.sum(grads * (projected_values - 0.5 * grads) * gamma)
-        value = value - gamma / 2
+        value = value - gamma / 2 + minimum
     return value, grads
 
 

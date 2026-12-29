@@ -35,9 +35,8 @@
 ##################################################################################
 
 import torch
-from .ddtw import dDTW
+from .ddtw import dDTW, _check_lengths
 from .backend.backend_cuda_cpp import compute_ctc_initialization, compute_subseq_initialization
-from itertools import product
 
 ####################### classical softDTW (SDTW) #################################
 class SDTW(dDTW):
@@ -415,6 +414,7 @@ class sparseDTW(dDTW):
 
 ########################### subsequence SDTW ######################################
 class subSDTW(dDTW):
+
     def __init__(self, 
                  cost_function = "MSE",
                  min_function="softmin",
@@ -529,6 +529,8 @@ class subSDTW(dDTW):
             N_max = C.shape[1]
             M_max = C.shape[2]
 
+        _check_lengths(list_N, list_M, N_max, M_max)
+
         if self.backend == "cuda_cpp":
             list_N = (torch.full((B,), N_max, device=self.device, dtype=torch.int64)
                       if list_N is None else
@@ -593,21 +595,20 @@ class subSDTW(dDTW):
 
             num_conditions = None
         
-        return super().forward(X=X,
-                               Y=Y,
-                               C=C,
-                               list_N=list_N,
-                               list_M=list_M,
-                               B_start=B_start,
-                               B_end=B_end,
-                               start_penalty=start_penalty,
-                               end_penalty=end_penalty,
-                               num_start_conditions=num_conditions,
-                               num_end_conditions=num_conditions)
+        return self._forward(self._cost_matrix(X, Y, C),
+                             list_N=list_N,
+                             list_M=list_M,
+                             B_start=B_start,
+                             B_end=B_end,
+                             start_penalty=start_penalty,
+                             end_penalty=end_penalty,
+                             num_start_conditions=num_conditions,
+                             num_end_conditions=num_conditions)
 ###################################################################################
 
 ################################## CTC ############################################
 class CTC(dDTW):
+
     # the algorithm assumes step sizes [(1,0), (1,1), (1,2)]
     def __init__(self, 
                  blank_penalty_weight = 1.0,
@@ -711,6 +712,7 @@ class CTC(dDTW):
         B = X.shape[0]
         N_max = X.shape[1]
         M_max = Y.shape[1]
+        _check_lengths(list_N, list_M, N_max, M_max)
         M_e = 2*M_max + 1
         device = torch.device(self.device)
         dtype = X.dtype
@@ -772,13 +774,12 @@ class CTC(dDTW):
                 W[b,:,2*list_M[b],-1] = 1e20
                 Y_e[b,2*list_M[b],self.blank_index] = 1
         
-        return super().forward(X=X,
-                               Y=Y_e,
-                               list_N=list_N,
-                               list_M=list_M_e,
-                               B_start=B_start,
-                               B_end=B_end,
-                               local_step_weights=W)
+        return self._forward(self._cost_matrix(X, Y_e, None),
+                             list_N=list_N,
+                             list_M=list_M_e,
+                             B_start=B_start,
+                             B_end=B_end,
+                             local_step_weights=W)
 ###################################################################################
 
 ############################ partial matching #####################################
@@ -886,21 +887,29 @@ class partial_matching(dDTW):
             N_max = C.shape[1]
             M_max = C.shape[2]
 
-        if list_N is None:
-            list_N = [N_max for _ in range(B)]
-        if list_M is None:
-            list_M = [M_max for _ in range(B)]
+        _check_lengths(list_N, list_M, N_max, M_max)
 
-        # all cells of the cost matrix
-        I = []
-        for b in range(B):
-            I.append([[n,m] for n,m in product(range(list_N[b]), range(list_M[b]))])          
-        
-        return super().forward(X=X,
-                               Y=Y,
-                               C=C,
-                               list_N=list_N,
-                               list_M=list_M,
-                               B_start=I,
-                               B_end=I)
+        if list_N is None:
+            list_N = torch.full((B,), N_max, device=self.device, dtype=torch.int32)
+        else:
+            list_N = self._as_fixed_tensor(list_N, torch.int32)
+        if list_M is None:
+            list_M = torch.full((B,), M_max, device=self.device, dtype=torch.int32)
+        else:
+            list_M = self._as_fixed_tensor(list_M, torch.int32)
+
+        # all cells of the cost matrix are start and end conditions, built on the device: the first
+        # list_N[b] * list_M[b] entries of item b are its cells in row-major order, the rest is unused padding
+        k = torch.arange(N_max * M_max, device=self.device, dtype=torch.int32).expand(B, -1)
+        num_conditions = list_N * list_M
+        cells = torch.stack((k // list_M[:, None], k % list_M[:, None]), dim=-1)
+
+        return self._forward(self._cost_matrix(X, Y, C),
+                             list_N=list_N,
+                             list_M=list_M,
+                             B_start=cells,
+                             B_end=cells,
+                             num_start_conditions=num_conditions,
+                             num_end_conditions=num_conditions,
+                             every_cell_is_start_and_end=True)
 ###################################################################################

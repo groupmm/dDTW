@@ -114,7 +114,35 @@ def compute_subseq_initialization(
     )
 
 
+def _dense_from_keys(keys, values, shape, fill):
+    """Dense [B, N, M] matrix from sparse boundary conditions (sorted keys n * M + m per batch item, as returned
+    by the forward kernel). Of duplicate keys, the last one is used, as in the kernels."""
+    B, N, M = shape
+    out = torch.full((B * N * M,), fill, dtype=values.dtype, device=values.device)
+    used = keys != torch.iinfo(torch.int64).max
+    used[:, :-1] &= keys[:, :-1] != keys[:, 1:]
+    flat = (torch.arange(B, device=keys.device)[:, None] * (N * M) + keys)[used]
+    in_range = (flat >= 0) & (flat < B * N * M)
+    out[flat[in_range]] = values[used][in_range]
+    return out.view(B, N, M)
+
+
+def _dense_boundary_matrices(C, start_keys, start_weights, end_keys, end_grads):
+    """Dense C_start and GE matrices for store_debug (the kernels store boundary conditions sparsely)."""
+    B = C.shape[0]
+    start_values = C.reshape(B, -1).gather(1, start_keys.clamp(max=C[0].numel() - 1)) * start_weights
+    C_start = _dense_from_keys(start_keys, start_values, C.shape, float("inf"))
+    GE = _dense_from_keys(end_keys, end_grads, C.shape, 0.0)
+    return C_start, GE
+
+
 class _backend_CUDA_CPP(Function):
+    # tiled wavefront with tiles of tile_size x tile_size cells (one block per tile). Whatever the tile size, the
+    # chain of dependent wavefront steps is about 2 (N + M) long: larger tiles need fewer launches but give fewer
+    # blocks per launch and more shared memory per block, smaller tiles the opposite. 16 is a middle value
+    # (about 6 KB of shared memory with the default steps). Tiles whose shared memory exceeds 48 KB (large tiles or
+    # steps) are halved. All tile sizes give bit-identical results.
+    tile_size = 16
     C_matrix = None
     D_matrix = None
     E_matrix = None
@@ -140,13 +168,19 @@ class _backend_CUDA_CPP(Function):
         W_start,
         W_end,
         store_debug,
+        partial_matching=False,
     ):
         ext = get_extension()
+        ctx.min_func_id = _min_func_id(min_function)
         gamma_value = float(gamma.item())
+        tile_size = int(_backend_CUDA_CPP.tile_size)
+        ctx.tile_size = tile_size
+        # the kernels need the step sizes on the host; copy once here, not again in backward
+        step_sizes = step_sizes.cpu()
 
-        cost_out, G, K, GE, D, C_start = ext.ddtw_forward(
+        cost_out, D, start_keys, start_weights, end_keys, end_grads, G = ext.ddtw_forward(
             C,
-            _min_func_id(min_function),
+            ctx.min_func_id,
             gamma_value,
             step_sizes,
             W,
@@ -158,15 +192,23 @@ class _backend_CUDA_CPP(Function):
             num_end_conditions,
             W_start,
             W_end,
+            tile_size,
+            bool(store_debug),
+            partial_matching,
         )
 
+        ctx.partial_matching = partial_matching
         ctx.list_N = list_N
         ctx.list_M = list_M
         ctx.step_sizes = step_sizes
         ctx.store_debug = store_debug
-        ctx.save_for_backward(G.detach(), K.detach(), GE.detach())
+        # the backward pass recomputes the local gradients from C, D and W
+        ctx.gamma = gamma_value
+        ctx.save_for_backward(C.detach(), D, W, start_keys, start_weights, end_keys, end_grads)
 
         if store_debug:
+            ctx.G = G
+            C_start, GE = _dense_boundary_matrices(C.detach(), start_keys, start_weights, end_keys, end_grads)
             _backend_CUDA_CPP.C_matrix = C.detach()
             _backend_CUDA_CPP.D_matrix = D.detach()
             _backend_CUDA_CPP.G_matrix = G.detach()
@@ -182,23 +224,33 @@ class _backend_CUDA_CPP(Function):
     @staticmethod
     def backward(ctx, grad_output):
         ext = get_extension()
-        G, K, GE = ctx.saved_tensors
+        C, D, W, start_keys, start_weights, end_keys, end_grads = ctx.saved_tensors
         grad_C, E = ext.ddtw_backward(
-            G,
-            K,
-            GE,
+            C,
+            D,
+            W,
+            ctx.min_func_id,
+            ctx.gamma,
+            start_keys,
+            start_weights,
+            end_keys,
+            end_grads,
             grad_output,
             ctx.list_N,
             ctx.list_M,
             ctx.step_sizes,
+            ctx.tile_size,
+            bool(ctx.store_debug),
+            ctx.partial_matching,
         )
 
         if ctx.store_debug:
             _backend_CUDA_CPP.E_matrix = E.detach()
-            _backend_CUDA_CPP.H_matrix = (E * G).detach()
+            _backend_CUDA_CPP.H_matrix = (E * ctx.G).detach()
 
         return (
             grad_C,
+            None,
             None,
             None,
             None,

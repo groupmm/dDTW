@@ -118,3 +118,17 @@ def test_partial_matching_matches_reference_score_and_path_gradient(backend):
         atol=1e-5,
         rtol=1e-5,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_cuda_matches_cpu_with_variable_lengths():
+    # many more than 32 end conditions (parallel end kernel) and padded boundary conditions
+    scores, rows, cols = _random_score_batch(7, 4, 40, 30)
+    results = []
+    for backend in ("cpu_numba", "cuda_cpp"):
+        model = partial_matching(backend=backend, cost_function="MSE")
+        C = (-scores).to(model.device).requires_grad_()
+        value = model(C=C, list_N=rows, list_M=cols)
+        value.backward()
+        results.append((value.detach().cpu(), C.grad.cpu()))
+    torch.testing.assert_close(results[0], results[1])

@@ -111,6 +111,27 @@ def _backend_device(backend, cuda_device):
     return "cpu"
 
 
+def _check_lengths(list_N, list_M, N_max, M_max):
+    """Lengths outside 1..padded size would index out of bounds, in the CUDA and Numba backends without an
+    error. Reads the values, which synchronizes only if the caller passes the lengths as a GPU tensor."""
+    for name, lengths, limit in (("list_N", list_N, N_max), ("list_M", list_M, M_max)):
+        if lengths is None:
+            continue
+        lengths = torch.as_tensor(lengths)
+        if int(lengths.min()) < 1 or int(lengths.max()) > limit:
+            raise ValueError("%s must be between 1 and the padded sequence length %d" % (name, limit))
+
+
+def _check_num_conditions(num_conditions, conditions):
+    """Counts above the padded number of conditions would index out of bounds. Condition lists need no check here:
+    their counts have to match the lists."""
+    if num_conditions is None or not (conditions is None or isinstance(conditions, torch.Tensor)):
+        return
+    padded = 1 if conditions is None else conditions.shape[1]
+    if int(torch.as_tensor(num_conditions).max()) > padded:
+        raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
+
+
 # dDTW loss class
 class dDTW(torch.nn.Module):
     def __init__(self, 
@@ -198,9 +219,10 @@ class dDTW(torch.nn.Module):
             )
         self.normalization = normalization
 
-        self.gamma = torch.tensor([gamma], device=self.device, dtype=self.dtype_float, requires_grad=False)
+        # gamma and step_sizes are read on the host: keeping them there avoids a GPU synchronization per forward
+        self.gamma = torch.tensor([gamma], dtype=self.dtype_float, requires_grad=False)
 
-        self.step_sizes = torch.tensor(step_sizes, device=self.device, dtype=torch.int16, requires_grad=False)
+        self.step_sizes = torch.tensor(step_sizes, dtype=torch.int32, requires_grad=False)
         if self.step_sizes.dim() != 2 or self.step_sizes.shape[1] != 2:
             raise ValueError("step_sizes must have shape (num_steps, 2)")
 
@@ -234,7 +256,7 @@ class dDTW(torch.nn.Module):
                 raise ValueError("num_conditions must have shape (B,)")
 
         if boundary_conditions is None:
-            boundary_tensor = default_boundary.to(device=self.device, dtype=torch.int16)
+            boundary_tensor = default_boundary.to(device=self.device, dtype=torch.int32)
             if num_conditions is None:
                 num_conditions = torch.ones(B, device=self.device, dtype=torch.int32, requires_grad=False)
         elif isinstance(boundary_conditions, torch.Tensor):
@@ -244,11 +266,13 @@ class dDTW(torch.nn.Module):
                 raise ValueError("boundary_conditions batch dimension must match the cost matrix batch size")
             if boundary_conditions.shape[2] != 2:
                 raise ValueError("boundary_conditions must store two indices per condition")
-            boundary_tensor = boundary_conditions.detach().to(device=self.device, dtype=torch.int16)
+            boundary_tensor = boundary_conditions.detach().to(device=self.device, dtype=torch.int32)
             if num_conditions is None:
                 if penalties is not None and not isinstance(penalties, torch.Tensor):
-                    num_conditions = torch.as_tensor([len(batch_penalties) for batch_penalties in penalties],
-                                                     device=self.device, dtype=torch.int32)
+                    counts = [len(batch_penalties) for batch_penalties in penalties]
+                    if max(counts) > boundary_tensor.shape[1]:
+                        raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
+                    num_conditions = torch.as_tensor(counts, device=self.device, dtype=torch.int32)
                 else:
                     num_conditions = torch.full((B,), boundary_tensor.shape[1], device=self.device, dtype=torch.int32, requires_grad=False)
         else:
@@ -271,12 +295,10 @@ class dDTW(torch.nn.Module):
                 batch_conditions.extend([[0, 0] for _ in range(max_conditions - len(batch_conditions))])
                 padded_conditions.append(batch_conditions)
 
-            boundary_tensor = torch.as_tensor(padded_conditions, device=self.device, dtype=torch.int16)
+            boundary_tensor = torch.as_tensor(padded_conditions, device=self.device, dtype=torch.int32)
             num_conditions = torch.as_tensor(num_conditions_list, device=self.device, dtype=torch.int32)
 
         max_conditions = boundary_tensor.shape[1]
-        if int(torch.max(num_conditions)) > max_conditions:
-            raise ValueError("num_conditions cannot exceed the padded number of boundary conditions")
         if penalties is None:
             weights = torch.full((B, max_conditions), default_penalty, device=self.device, dtype=self.dtype_float, requires_grad=False)
         elif isinstance(penalties, torch.Tensor):
@@ -358,48 +380,54 @@ class dDTW(torch.nn.Module):
             Scalar batch-mean dDTW loss after the configured normalization.
         """
 
-        # cost matrix #####################################################################################
-        if X is not None:
-            X = X.to(device=self.device)
-        if Y is not None:
-            Y = Y.to(device=self.device)
-        if C is not None:
-            C = C.to(device=self.device)
+        C = self._cost_matrix(X, Y, C)
 
+        # check the caller's input; _forward relies on it
+        _check_lengths(list_N, list_M, C.shape[1], C.shape[2])
+        _check_num_conditions(num_start_conditions, B_start)
+        _check_num_conditions(num_end_conditions, B_end)
+
+        return self._forward(C, B_start=B_start, B_end=B_end, list_N=list_N, list_M=list_M,
+                             local_step_weights=local_step_weights, start_penalty=start_penalty,
+                             end_penalty=end_penalty, num_start_conditions=num_start_conditions,
+                             num_end_conditions=num_end_conditions)
+
+    def _cost_matrix(self, X, Y, C):
+        """C on the loss device, computed from X and Y if both are given."""
         if (X is not None) and (Y is not None):
+            X = X.to(device=self.device)
+            Y = Y.to(device=self.device)
             if (len(X.shape) == 3) and (len(Y.shape) == 3):
-                X_ = X[:,:,:,None]
-                Y_ = Y[:,:,:,None]
-                #print("expanded dim.")
-                C = self.cost_function(X_, Y_)
+                return self.cost_function(X[:,:,:,None], Y[:,:,:,None])
+            return self.cost_function(X, Y)
+        if C is None:
+            raise ValueError("Pass either X and Y, or a precomputed cost matrix C.")
+        return C.to(device=self.device)
 
-            else:
-                C = self.cost_function(X, Y)
-        else:
-            if C is None:
-                raise ValueError("Pass either X and Y, or a precomputed cost matrix C.")
-            
+    def _forward(self, C, B_start=None, B_end=None, list_N=None, list_M=None, local_step_weights=None,
+                 start_penalty=None, end_penalty=None, num_start_conditions=None, num_end_conditions=None,
+                 every_cell_is_start_and_end=False):
+        """The loss for a cost matrix on the loss device. Lengths and condition counts are not checked: forward
+        checks the caller's, and subclasses that build their own call this directly."""
         B = C.shape[0]
         N = C.shape[1]
         M = C.shape[2]
 
-        ##################################################################################################
-
         # sequence lengths ################################################################################
         if list_N is None:
-            self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int16, requires_grad=False)
+            self.list_N = torch.full((B,), N, device=self.device, dtype=torch.int32, requires_grad=False)
         else:
-            self.list_N = self._as_fixed_tensor(list_N, torch.int16)
+            self.list_N = self._as_fixed_tensor(list_N, torch.int32)
 
         if list_M is None:
-            self.list_M = torch.full((B,), M, device=self.device, dtype=torch.int16, requires_grad=False)
+            self.list_M = torch.full((B,), M, device=self.device, dtype=torch.int32, requires_grad=False)
         else:
-            self.list_M = self._as_fixed_tensor(list_M, torch.int16)
+            self.list_M = self._as_fixed_tensor(list_M, torch.int32)
         ####################################################################################################
 
         
         # boundary conditions ##############################################################################
-        default_B_start = torch.zeros((B, 1, 2), device=self.device, dtype=torch.int16, requires_grad=False)
+        default_B_start = torch.zeros((B, 1, 2), device=self.device, dtype=torch.int32, requires_grad=False)
         default_B_end = torch.stack((self.list_N - 1, self.list_M - 1), dim=-1).unsqueeze(1)
 
         self.B_start, self.num_start_conditions, self.W_start = self._prepare_boundary_conditions(
@@ -418,9 +446,12 @@ class dDTW(torch.nn.Module):
             self.step_weights = self.global_step_weights.expand(B,N,M,-1)
         ########################################################################################################
 
+        # CUDA only: tell the kernels that every cell is a start and end condition
+        extra = ((True,) if every_cell_is_start_and_end and self.core is _backend_CUDA_CPP and not self.store_debug
+                 else ())
         dDTW_cost = self.compute_dDTW(C, self.min_function, self.gamma, self.step_sizes, self.step_weights, 
                                           self.list_N, self.list_M, self.B_start, self.B_end, self.num_start_conditions, self.num_end_conditions,
-                                         self.W_start, self.W_end, self.store_debug)
+                                         self.W_start, self.W_end, self.store_debug, *extra)
 
         if self.normalization == "N":
             dDTW_cost_mean = torch.mean(dDTW_cost/self.list_N)

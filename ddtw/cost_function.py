@@ -59,7 +59,7 @@ class CUDACost(Function):
             C = ext.ctc_cost_forward(X, Y)
             ctx.save_for_backward(X.detach(), Y.detach())
         elif local_cost_function == "BCE":
-            X_ = torch.clamp(X, min=1e-20, max=1 - 1e-20)
+            X_ = torch.clamp(X, min=1e-20, max=1 - 1e-7)
             logX = torch.log(X_)
             log1minusX = torch.log(1 - X_)
             C = ext.bce_cost_forward(logX, log1minusX, Y)
@@ -110,8 +110,12 @@ def bce_cost_torch(X, Y):
 
 def get_cost_function(local_cost="MSE", use_cuda=True):
     if use_cuda:
-        cost = CUDACost.apply
-        return lambda x, y: cost(x, y, local_cost)
+        def cost(x, y):
+            # always in float32, also inside torch.autocast
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return CUDACost.apply(x.float().contiguous(), y.float().contiguous(), local_cost)
+
+        return cost
 
     if local_cost == "MSE":
         return mse_cost_torch
